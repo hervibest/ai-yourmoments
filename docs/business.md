@@ -49,8 +49,8 @@ There is no scheduled search here that revisits all old photos. The application 
 | A candidate was found | The system found a similar face. It could be someone else. | Check access before display and give people a way to report incorrect suggestions. |
 | A result arrived with no suggestions | There may be no eligible photos yet, no detectable face, a creator exclusion or a search failure. | Avoid telling the person that no photos of them exist. Check processing and reference quality first. |
 | A facecam says “processed” | The service can set this flag even when it stored no usable face. | Verify a usable reference exists before promising future discovery. |
-| No result arrived | Processing or delivery may have failed even if the job was acknowledged. | Trace the original request and check for partial results before trying again. |
-| A batch says “SUCCESS” | Some submitted photos may be missing. | Compare the submitted and returned photo IDs before telling the photographer the collection is complete. |
+| No result arrived | Processing or delivery may have failed, or the input may have been rejected. | Trace the original request and check for partial results before trying again. |
+| A batch says “SUCCESS” | The worker finished processing the submitted batch and published a result. | Compare the submitted and returned photo IDs before telling the photographer the collection is complete. |
 
 ## Business decisions still open
 

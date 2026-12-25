@@ -4,9 +4,9 @@ YourMoments helps people find photos they may appear in. A photographer can uplo
 
 For a nontechnical walkthrough, start with the [business guide](docs/business.md).
 
-**Integration path:** send JSON jobs through NATS JetStream and consume the corresponding result events. The [Docker image](Dockerfile) starts the worker. The separate gRPC server has a [processing defect](docs/issues.md#grpc-processing).
+**Integration path:** send JSON jobs through NATS JetStream and consume the corresponding result events. The [Docker image](Dockerfile) starts the worker. The separate gRPC server exposes the same processing workflows.
 
-**Operational warning:** the worker can acknowledge a job even when no result was published. It can also delete an existing input stream if its subjects differ. Read the [startup checks](docs/operations.md#before-starting) before connecting to shared infrastructure.
+The worker preserves an existing input stream on a subject mismatch and acknowledges jobs after result publication. See the [operations guide](docs/operations.md) for retry behavior.
 
 ## Where to start
 
@@ -17,6 +17,7 @@ For a nontechnical walkthrough, start with the [business guide](docs/business.md
 | Integrate a producer or consumer | [Message examples, fields and scoring](docs/contracts.md) |
 | Start the worker, verify results or diagnose failures | [Operations guide](docs/operations.md) |
 | Decide what to fix and how to test it | [Known issues and verification criteria](docs/issues.md) |
+| Review code quality and plan the refactor | [Worker refactor plan](docs/superpowers/plans/2026-12-20-worker-refactor.md) |
 
 ## Business workflow
 
@@ -55,9 +56,9 @@ flowchart LR
 
 1. The [worker](app_main/worker/main.py) subscribes to three subjects, decodes JSON and passes fields to [AIUseCase](internal/usecase/ai_usecase.py). Batch items use [dataclasses](internal/model/ai_model.py).
 2. The use case downloads each image to `/tmp/{photo_id}.jpg` or `/tmp/{user_id}.jpg`. The [recognizer](internal/services/face_recognizer_service.py) reads it with OpenCV, converts BGR to RGB and runs InsightFace `buffalo_l`. Each face produces a bounding box and a 512-number vector (an embedding used for comparison).
-3. The [vector repository](internal/repository/ai_repository.py) stores each vector and searches the opposite collection. [Dependency factories](internal/dependency.py) reuse the recognizer and repository within a process after first use.
+3. The [vector repository](internal/repository/ai_repository.py) stores each vector and searches the opposite collection. [Dependency factories](internal/dependency.py) construct one recognizer and repository per process before subscriptions start.
 4. For photos, the use case draws boxes, writes a JPEG and uploads it using the [MinIO client](internal/config/minio_config.py). Facecams skip the upload. The normal completion path removes local images.
-5. The [publisher](internal/publisher/jetstream.py) opens a NATS connection, publishes one JSON result and drains the connection. The worker then decides whether to acknowledge the input. Database writes, uploads, publication and acknowledgment are separate operations. A failure can leave partial results.
+5. The [publisher](internal/publisher/jetstream.py) publishes one JSON result using the worker’s shared JetStream connection. The worker then decides whether to acknowledge the input. Database writes, uploads, publication and acknowledgment are separate operations. A failure can leave partial results.
 
 ### Stored data
 
@@ -72,4 +73,4 @@ Milvus string fields have a maximum length of 50. Both vector fields use `FLOAT_
 
 ### Other code paths
 
-The [web entry point](app_main/web/main.py) runs gRPC with reflection, health reporting and Consul registration. It is a separate process. The [photo service adapter](internal/adapter/photo_service.py) and [Celery configuration](internal/config/celery_config.py) remain in the tree. The worker calls the use cases directly and publishes results through JetStream. It does not require a Celery worker or a photo-service gRPC callback.
+The [web entry point](app_main/web/main.py) runs gRPC with reflection, health reporting and Consul registration. It is a separate process. The [photo service adapter](internal/adapter/photo_service.py) remains in the tree. The worker calls the use cases directly and publishes results through JetStream. It does not require a Celery worker or a photo-service gRPC callback.

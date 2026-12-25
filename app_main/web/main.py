@@ -1,3 +1,4 @@
+import logging
 import os
 import socket
 import grpc
@@ -6,38 +7,34 @@ import threading
 import time
 import signal
 import sys
-from pathlib import Path
 from concurrent import futures
-from dotenv import load_dotenv
+import nats
 
+from internal.config.logging_config import configure_logging, log_event
 from internal.pb import ai_pb2_grpc, ai_pb2
 from internal.delivery.grpc.ai_handler import AIHandler
-from internal.usecase.ai_usecase import AIUseCase
+from internal.dependency import create_usecase, load_environment
+from internal.publisher.jetstream import publish_json
 from grpc_reflection.v1alpha import reflection
 from grpc_health.v1 import health, health_pb2_grpc, health_pb2
 
 
-# Load .env secara absolut
-env_path = Path(__file__).resolve().parents[3] / ".env"
-load_dotenv(dotenv_path=env_path)
+logger = logging.getLogger(__name__)
 
-# Ambil variabel dari environment
-GRPC_HOST = os.getenv("GRPC_HOST", "0.0.0.0")
-GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
 
-CONSUL_HOST = os.getenv("CONSUL_HOST", "localhost")
-CONSUL_PORT = int(os.getenv("CONSUL_PORT", "8500"))
-CONSUL_TTL = os.getenv("CONSUL_TTL", "10s")
-CONSUL_DEREGISTER_AFTER = os.getenv("CONSUL_DEREGISTER_AFTER", "1m")
-
-SERVICE_NAME = os.getenv("SERVICE_NAME", "ai-svc-grpc")
+async def publish_with_connection(subject: str, payload: dict) -> None:
+    client = await nats.connect(os.getenv("NATS_URL", "nats://localhost:4222"))
+    try:
+        await publish_json(client.jetstream(), subject, payload)
+    finally:
+        await client.close()
 
 
 def get_local_ip():
     """Kembalikan IP lokal non-loopback."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.connect(('8.8.8.8', 80))
+        s.connect(("8.8.8.8", 80))
         ip_address = s.getsockname()[0]
     except Exception:
         ip_address = "127.0.0.1"
@@ -48,17 +45,25 @@ def get_local_ip():
 
 def register_with_consul(service_name, service_id, address, port, tags=None):
     """Daftarkan service ke Consul dengan TTL check."""
-    c = consul.Consul(host=CONSUL_HOST, port=CONSUL_PORT)
+    c = consul.Consul(
+        host=os.getenv("CONSUL_HOST", "localhost"),
+        port=int(os.getenv("CONSUL_PORT", "8500")),
+    )
 
     try:
         c.agent.service.deregister(service_id)
-        print(f"♻️  Deregister service '{service_id}' (jika ada sebelumnya)")
+        log_event(logger, logging.DEBUG, "consul_stale_registration_removed")
     except Exception as e:
-        print("⚠️  Gagal deregister:", e)
+        log_event(
+            logger,
+            logging.WARNING,
+            "consul_deregister_failed",
+            error_type=type(e).__name__,
+        )
 
     check = {
-        "TTL": CONSUL_TTL,
-        "DeregisterCriticalServiceAfter": CONSUL_DEREGISTER_AFTER,
+        "TTL": os.getenv("CONSUL_TTL", "10s"),
+        "DeregisterCriticalServiceAfter": os.getenv("CONSUL_DEREGISTER_AFTER", "1m"),
     }
 
     c.agent.service.register(
@@ -67,9 +72,9 @@ def register_with_consul(service_name, service_id, address, port, tags=None):
         address=address,
         port=port,
         tags=tags or [],
-        check=check
+        check=check,
     )
-    print(f"✅ Service '{service_name}' registered at {address}:{port}")
+    log_event(logger, logging.INFO, "consul_registered")
     return c
 
 
@@ -79,17 +84,27 @@ def ttl_heartbeat(consul_client, service_id, interval=5):
     while True:
         try:
             consul_client.agent.check.ttl_pass(check_id)
-            print(f"❤️  TTL heartbeat sent for {check_id}")
+            log_event(logger, logging.DEBUG, "consul_heartbeat_sent")
         except Exception as e:
-            print("❌ Heartbeat error:", e)
+            log_event(
+                logger,
+                logging.WARNING,
+                "consul_heartbeat_failed",
+                error_type=type(e).__name__,
+            )
         time.sleep(interval)
 
 
 def serve():
+    load_environment()
+    configure_logging("yourmoments-grpc")
+    GRPC_HOST = os.getenv("GRPC_HOST", "0.0.0.0")
+    GRPC_PORT = int(os.getenv("GRPC_PORT", "50051"))
+    SERVICE_NAME = os.getenv("SERVICE_NAME", "ai-svc-grpc")
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=5))
 
     # Dependency injection
-    usecase = AIUseCase()
+    usecase = create_usecase(publish_with_connection)
     handler = AIHandler(usecase)
     ai_pb2_grpc.add_AiServiceServicer_to_server(handler, server)
 
@@ -99,8 +114,8 @@ def serve():
 
     # Enable reflection
     SERVICE_NAMES = (
-        ai_pb2.DESCRIPTOR.services_by_name['AiService'].full_name,
-        health_pb2.DESCRIPTOR.services_by_name['Health'].full_name,
+        ai_pb2.DESCRIPTOR.services_by_name["AiService"].full_name,
+        health_pb2.DESCRIPTOR.services_by_name["Health"].full_name,
         reflection.SERVICE_NAME,
     )
     reflection.enable_server_reflection(SERVICE_NAMES, server)
@@ -110,30 +125,37 @@ def serve():
 
     server.add_insecure_port(f"{GRPC_HOST}:{GRPC_PORT}")
     server.start()
-    print(f"🚀 gRPC Server started on {GRPC_HOST}:{GRPC_PORT}")
+    log_event(logger, logging.INFO, "grpc_started", port=GRPC_PORT)
 
     # Register to Consul
     ip_address = get_local_ip()
     service_id = f"{SERVICE_NAME}-{GRPC_PORT}"
-    consul_client = register_with_consul(SERVICE_NAME, service_id, ip_address, GRPC_PORT, tags=["grpc", "ai"])
+    consul_client = register_with_consul(
+        SERVICE_NAME, service_id, ip_address, GRPC_PORT, tags=["grpc", "ai"]
+    )
 
     # Heartbeat thread
-    heartbeat_thread = threading.Thread(target=ttl_heartbeat, args=(consul_client, service_id), daemon=True)
+    heartbeat_thread = threading.Thread(
+        target=ttl_heartbeat, args=(consul_client, service_id), daemon=True
+    )
     heartbeat_thread.start()
 
     # Graceful shutdown handler
     def shutdown_handler(signum, frame):
-        print(f"🛑 Received signal {signum}. Shutting down...")
+        log_event(logger, logging.INFO, "grpc_stopping", signal=signum)
         try:
-            print("📤 Deregistering from Consul...")
             consul_client.agent.service.deregister(service_id)
-            print("✅ Service deregistered")
+            log_event(logger, logging.DEBUG, "consul_deregistered")
         except Exception as e:
-            print("❌ Error during deregister:", e)
+            log_event(
+                logger,
+                logging.WARNING,
+                "consul_deregister_failed",
+                error_type=type(e).__name__,
+            )
 
-        print("⏹ Stopping gRPC server...")
-        server.stop(grace=None)  # You can add grace period like server.stop(5)
-        print("👋 Shutdown complete.")
+        server.stop(grace=30).wait()
+        log_event(logger, logging.INFO, "grpc_stopped")
         sys.exit(0)
 
     # Register signal handlers

@@ -1,296 +1,273 @@
-import os
-import json
-import signal
-import logging
 import asyncio
-from pathlib import Path
-from dotenv import load_dotenv
+import json
+import logging
+import os
+import signal
+from functools import partial
+
 import nats
-from nats.errors import TimeoutError
-from internal.usecase.ai_usecase import AIUseCase
-from internal.model.ai_model import  AIBulkPhoto, AIPhoto
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
+from nats.js.errors import NotFoundError
 
-# Load environment variables
-env_path = Path(__file__).resolve().parents[3] / ".env"
-load_dotenv(dotenv_path=env_path)
+from internal.config.logging_config import configure_logging, correlation_id, log_event
+from internal.dependency import create_usecase, load_environment
+from internal.model.ai_model import AIBulkPhoto, AIPhoto
+from internal.publisher.jetstream import publish_json
+from internal.services.image_files import InvalidJob
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
 logger = logging.getLogger(__name__)
+STREAM = "AI_STREAM"
+SUBJECTS = ("AI.PHOTO.PROCESS", "AI.FACECAM.PROCESS", "AI.BULK_PHOTO.PROCESS")
+
 
 class AISubscriber:
-    def __init__(self, nc, js, ai_usecase: AIUseCase):
+    def __init__(self, nc, js, ai_usecase):
         self.nc = nc
+        self.subscriptions = []
         self.js = js
         self.ai_usecase = ai_usecase
-        self.should_exit = False
         self.max_retries = 3
-        self.retry_delay = 5  # seconds
+        self.retry_delay = 5
+        self.processing = asyncio.Lock()
 
-    async def _ensure_stream_exists(self):
-        """Ensure the stream exists with proper configuration"""
-              
-        target_subjects = [
-            "AI.PHOTO.PROCESS",
-            "AI.FACECAM.PROCESS",
-            "AI.BULK_PHOTO.PROCESS"
-        ]
-                     
-        retries = 0
-        while retries < self.max_retries:
+    async def _ensure_stream_exists(self) -> bool:
+        for attempt in range(self.max_retries):
             try:
-                # Check if stream exists
-                stream = await self.js.stream_info("AI_STREAM")
-                logger.info("Trying to update AI_STREAM with correct subjects")
-                     
-                # Hanya update jika subjects berbeda
-                if set(stream.config.subjects) != set(target_subjects):
-                    logger.info("Trying to update AI_STREAM with correct subjects")
-                    await self.js.delete_stream("AI_STREAM")
-                    await self.js.update_stream(
-                        name="AI_STREAM",
-                        config=nats.js.api.StreamConfig(
-                            name="AI_STREAM",
-                            subjects=target_subjects,
-                            # retention=nats.js.api.RetentionPolicy.WORK_QUEUE,
-                            max_msgs=10000,
-                            max_age= 2600 * 1_000_000,
-                            storage=nats.js.api.StorageType.FILE
-                        )
+                try:
+                    stream = await self.js.stream_info(STREAM)
+                except NotFoundError:
+                    await self.js.add_stream(
+                        name=STREAM,
+                        subjects=list(SUBJECTS),
+                        max_msgs=10000,
+                        max_age=2600 * 1_000_000,
+                        storage=StorageType.FILE,
                     )
-                    logger.info("Updated AI_STREAM with correct subjects")
+                    return True
+                if set(stream.config.subjects or ()) != set(SUBJECTS):
+                    log_event(
+                        logger, logging.ERROR, "stream_subject_mismatch", stream=STREAM
+                    )
+                    return False
                 return True
-            except Exception as e:
-                if "stream not found" in str(e).lower():
-                    try:
-                        # Create stream if doesn't exist
-                        await self.js.add_stream(
-                            name="AI_STREAM",
-                            subjects=target_subjects,
-                            # retention=nats.js.api.RetentionPolicy.WORK_QUEUE,
-                            max_msgs=10000,
-                            max_age= 2600 * 1_000_000,
-                            storage=nats.js.api.StorageType.FILE
-                        )
-                        
-                        logger.info("Successfully created AI_STREAM")
-                        return True
-                    except Exception as create_error:
-                        logger.error(f"Failed to create stream (attempt {retries + 1}): {create_error}")
-                        retries += 1
-                        await asyncio.sleep(self.retry_delay)
-                else:
-                    logger.error(f"Error checking stream: {e}")
-                    retries += 1
+            except Exception as error:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "stream_check_failed",
+                    stream=STREAM,
+                    error_type=type(error).__name__,
+                )
+                if attempt + 1 < self.max_retries:
                     await asyncio.sleep(self.retry_delay)
-        
-        logger.error("Max retries reached for stream creation")
         return False
 
     async def process_photo_handler(self, msg):
-        try:
-            data = json.loads(msg.data.decode())
-            logger.info(f"Processing photo: {data['photo_id']}")
-
-            success, error_message = await self.ai_usecase.process_photo(
-                data['photo_id'],
-                data['creator_id'],
-                data['url'],
-                data['original_filename']
-            )
-
-            if success:
-                logger.info(f"Successfully processed photo {data['photo_id']}")
-                await msg.ack()
-            else:
-                logger.error(f"Failed to process photo {data['photo_id']}: {error_message}")
-                await msg.nak(delay=30)  # Negative acknowledgment with 30s delay
-
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid message format: {e}")
-            await msg.term()  # Terminate the message (won't be redelivered)
-        except Exception as e:
-            logger.error(f"Unexpected error processing photo: {e}")
-            await msg.nak(delay=60)  # Retry after 60s
+        await self._handle(
+            msg,
+            lambda data: self.ai_usecase.process_photo(
+                data["photo_id"],
+                data["creator_id"],
+                data["url"],
+                data["original_filename"],
+            ),
+            30,
+        )
 
     async def process_facecam_handler(self, msg):
-        try:
-            data = json.loads(msg.data.decode())
-            logger.info(f"Processing facecam for user: {data['user_id']}")
-
-            success, error_message = await self.ai_usecase.process_facecam(
-                data['user_id'],
-                data['creator_id'],
-                data['url']
-            )
-
-            if success:
-                logger.info(f"Successfully processed facecam for user {data['user_id']}")
-                await msg.ack()
-            else:
-                logger.error(f"Failed to process facecam for user {data['user_id']}: {error_message}")
-                await msg.nak(delay=30)
-
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid message format: {e}")
-            await msg.term()
-        except Exception as e:
-            logger.error(f"Unexpected error processing facecam: {e}")
-            await msg.nak(delay=60)
+        await self._handle(
+            msg,
+            lambda data: self.ai_usecase.process_facecam(
+                data["user_id"], data["creator_id"], data["url"]
+            ),
+            30,
+        )
 
     async def process_bulk_photo_handler(self, msg):
-        try:
-            data = json.loads(msg.data.decode())
-            logger.info(f"Processing bulk photo batch: {data['bulk_photo_id']}")
-
-            bulk_photo = AIBulkPhoto(
-                id = data['bulk_photo_id'],
-                creator_id = data['creator_id']
-            )
-            
-
-        # Sesuaikan dengan struktur dari Golang
-    # Create AIPhoto objects directly
-            photos = [
-                AIPhoto(
-                    id=p['id'],
-                    collection_url=p['collection_url'],
-                    original_filename=p['original_filename']
-                ) for p in data['photos']
-            ]
-
-
-            success, error_message = await self.ai_usecase.process_photo_bulk(
-                bulk_photo,
-                photos
-            )
-
-            if success:
-                logger.info(f"Successfully processed bulk photo batch {data['bulk_photo_id']}")
-                await msg.ack()
-            else:
-                logger.error(f"Failed to process bulk photo batch {data['bulk_photo_id']}: {error_message}")
-                await msg.nak(delay=60)  # Longer delay for bulk operations
-
-        except json.JSONDecodeError as e:
-            logger.error(f"Invalid message format: {e}")
-            await msg.term()
-        except Exception as e:
-            logger.error(f"Unexpected error processing bulk photos: {e}")
-            await msg.nak(delay=120)  # Longer delay for bulk operations
-
-    async def _subscribe_with_retry(self, subject, queue, cb):
-        """Helper method to handle subscription with retry logic"""
-        retries = 0
-        while retries < self.max_retries and not self.should_exit:
-            try:
-                sub = await self.js.subscribe(
-                    subject,
-                    # queue=queue,
-                    cb=cb,
-                    durable=f"{queue}_DURABLE_V4",
-                    config=nats.js.api.ConsumerConfig(
-                        deliver_policy=nats.js.api.DeliverPolicy.NEW,
-                        ack_policy=nats.js.api.AckPolicy.EXPLICIT,  # 🔴 WAJIB kalau pakai `cb`
-                        # ack_wait=datetime.timedelta(seconds=60),    # ✅ HARUS timedelta  # 🔴 Harus berupa `timedelta` jika kamu pakai Python NATS 2.x+
-                        max_deliver=5
+        def process(data):
+            batch = AIBulkPhoto(id=data["bulk_photo_id"], creator_id=data["creator_id"])
+            photos = data["photos"]
+            if not isinstance(photos, list) or len(photos) > self.ai_usecase.max_batch:
+                raise InvalidJob("Invalid batch")
+            return self.ai_usecase.process_photo_bulk(
+                batch,
+                [
+                    AIPhoto(
+                        id=photo["id"],
+                        collection_url=photo["collection_url"],
+                        original_filename=photo["original_filename"],
                     )
+                    for photo in photos
+                ],
+            )
+
+        await self._handle(msg, process, 60)
+
+    async def _handle(self, msg, process, retry_delay: int) -> None:
+        metadata = msg.metadata
+        token = correlation_id.set(f"{metadata.stream}:{metadata.sequence.stream}")
+        try:
+            await self._deliver(msg, process, retry_delay, metadata.num_delivered)
+        finally:
+            correlation_id.reset(token)
+
+    async def _deliver(self, msg, process, retry_delay: int, delivery: int) -> None:
+        log_event(logger, logging.DEBUG, "job_received", delivery=delivery)
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, UnicodeError):
+            await msg.term()
+            log_event(
+                logger,
+                logging.WARNING,
+                "job_rejected",
+                reason="invalid_json",
+                delivery=delivery,
+            )
+            return
+
+        heartbeat = asyncio.create_task(self._keep_alive(msg))
+        try:
+            async with self.processing:
+                success, _ = await process(data)
+        except InvalidJob:
+            await msg.term()
+            log_event(
+                logger,
+                logging.WARNING,
+                "job_rejected",
+                reason="invalid_input",
+                delivery=delivery,
+            )
+        except Exception as error:
+            await msg.nak(delay=retry_delay * 2)
+            log_event(
+                logger,
+                logging.WARNING,
+                "job_retry_requested",
+                error_type=type(error).__name__,
+                delivery=delivery,
+                retry_delay_seconds=retry_delay * 2,
+            )
+        else:
+            if success:
+                await msg.ack()
+                log_event(logger, logging.DEBUG, "job_acknowledged", delivery=delivery)
+            else:
+                await msg.nak(delay=retry_delay)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "job_retry_requested",
+                    reason="processing_or_publication_failed",
+                    delivery=delivery,
+                    retry_delay_seconds=retry_delay,
+                )
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def _keep_alive(self, msg) -> None:
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await msg.in_progress()
+            except Exception as error:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "job_heartbeat_failed",
+                    error_type=type(error).__name__,
                 )
 
-                logger.info(f"Successfully subscribed to {subject} in queue {queue}")
-                return sub
-            except Exception as e:
-                logger.error(f"Failed to subscribe to {subject} (attempt {retries + 1}): {e}")
-                retries += 1
-                await asyncio.sleep(self.retry_delay)
-        
-        logger.error(f"Max retries reached for {subject} subscription")
-        return None
-
-    async def start_subscribers(self):
+    async def start_subscribers(self) -> None:
         if not await self._ensure_stream_exists():
-            raise Exception("Failed to ensure stream exists")
+            raise RuntimeError("Could not initialize AI_STREAM")
 
-        # Create subscriptions with retry logic
-        subs = []
-        
-        for config in [
-            {"subject": "AI.PHOTO.PROCESS", "queue": "AI_PHOTO_CONSUMER_V1", "cb": self.process_photo_handler},
-            {"subject": "AI.FACECAM.PROCESS", "queue": "AI_FACECAM_CONSUMER_V1", "cb": self.process_facecam_handler},
-            {"subject": "AI.BULK_PHOTO.PROCESS", "queue": "AI_BULK_PHOTO_CONSUMER_V1", "cb": self.process_bulk_photo_handler}
-        ]:
-            sub = await self._subscribe_with_retry(config["subject"], config["queue"], config["cb"])
-            if sub:
-                subs.append(sub)
-
-        if len(subs) < 3:
-            raise Exception("Failed to initialize all subscriptions")
-
-    async def run(self):
-        try:
-            await self.start_subscribers()
-            
-            # Keep the connection alive
-            while not self.should_exit:
-                await asyncio.sleep(1)
-                
-                # Check connection status periodically
-                if not self.nc.is_connected:
-                    logger.error("NATS connection lost")
+        handlers = (
+            ("AI_PHOTO_CONSUMER_V1", self.process_photo_handler),
+            ("AI_FACECAM_CONSUMER_V1", self.process_facecam_handler),
+            ("AI_BULK_PHOTO_CONSUMER_V1", self.process_bulk_photo_handler),
+        )
+        for subject, (consumer, handler) in zip(SUBJECTS, handlers):
+            for attempt in range(self.max_retries):
+                try:
+                    subscription = await self.js.subscribe(
+                        subject,
+                        cb=handler,
+                        manual_ack=True,
+                        durable=f"{consumer}_DURABLE_V4",
+                        config=ConsumerConfig(
+                            deliver_policy=DeliverPolicy.NEW,
+                            ack_policy=AckPolicy.EXPLICIT,
+                            max_deliver=5,
+                            max_ack_pending=1,
+                        ),
+                    )
+                    self.subscriptions.append(subscription)
+                    log_event(
+                        logger, logging.INFO, "consumer_subscribed", subject=subject
+                    )
                     break
-                
-        except Exception as e:
-            logger.error(f"Error in subscriber: {e}")
-            raise
+                except Exception as error:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "consumer_subscription_failed",
+                        subject=subject,
+                        error_type=type(error).__name__,
+                        attempt=attempt + 1,
+                    )
+                    if attempt + 1 == self.max_retries:
+                        raise
+                    await asyncio.sleep(self.retry_delay)
 
-async def main():
-    # Initialize dependencies
-    ai_usecase = AIUseCase()
-    
-    # Connect to NATS with retry logic
-    nc = None
-    max_retries = 5
-    retry_delay = 5
-    
-    for attempt in range(max_retries):
+    async def drain(self) -> None:
+        # Leave the NATS request inbox active while callbacks publish their results.
         try:
-            nc = await nats.connect(
-                os.getenv("NATS_URL", "nats://localhost:4222"),
-                max_reconnect_attempts=-1,  # Infinite reconnect attempts
-                reconnect_time_wait=2  # 2 seconds between reconnects
-            )
-            js = nc.jetstream()
-            logger.info("Successfully connected to NATS")
-            break
-        except Exception as e:
-            logger.error(f"Connection attempt {attempt + 1} failed: {e}")
-            if attempt < max_retries - 1:
-                await asyncio.sleep(retry_delay)
-    
-    if not nc:
-        logger.error("Failed to connect to NATS after max retries")
-        return
+            async with asyncio.timeout(300):
+                await asyncio.gather(*(sub.drain() for sub in self.subscriptions))
+            await self.nc.drain()
+        finally:
+            if not self.nc.is_closed:
+                await self.nc.close()
 
-    subscriber = AISubscriber(nc, js, ai_usecase)
-    
-    # Graceful shutdown handler
-    def signal_handler():
-        logger.info("Received shutdown signal")
-        subscriber.should_exit = True
-    
-    signal.signal(signal.SIGINT, lambda s, f: signal_handler())
-    signal.signal(signal.SIGTERM, lambda s, f: signal_handler())
-    
+
+async def main() -> None:
+    load_environment()
+    configure_logging("yourmoments-worker")
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, shutdown.set)
+
+    async def notify_shutdown() -> None:
+        shutdown.set()
+
+    async with asyncio.timeout(25):
+        nc = await nats.connect(
+            os.getenv("NATS_URL", "nats://localhost:4222"),
+            max_reconnect_attempts=-1,
+            reconnect_time_wait=2,
+            closed_cb=notify_shutdown,
+        )
+    log_event(logger, logging.INFO, "broker_connected")
+    subscriber = None
     try:
-        await subscriber.run()
-    except Exception as e:
-        logger.error(f"Fatal error in subscriber: {e}")
+        js = nc.jetstream()
+        usecase = await asyncio.to_thread(create_usecase, partial(publish_json, js))
+        subscriber = AISubscriber(nc, js, usecase)
+        if not shutdown.is_set():
+            await subscriber.start_subscribers()
+        await shutdown.wait()
+        log_event(logger, logging.INFO, "worker_stopping")
     finally:
-        await nc.close()
-        logger.info("NATS connection closed")
+        if not nc.is_closed:
+            if subscriber is not None and nc.is_connected:
+                await subscriber.drain()
+            else:
+                await nc.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())

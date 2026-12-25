@@ -1,0 +1,14 @@
+.git
+.github
+.env*
+env
+venv
+.venv
+models
+volumes
+photo
+.aws
+.agents
+.codex
+.idea
+**/__pycache__

@@ -6,6 +6,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: ai-svc
+    stop_grace_period: 320s
     env_file:
       - .env.development
     ports:

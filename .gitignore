@@ -37,7 +37,6 @@ htmlcov/
 
 # Docker files
 docker-compose.override.yml
-.dockerignore
 
 # Pytest cache
 .pytest_cache/
@@ -45,7 +44,6 @@ docker-compose.override.yml
 # Miscellaneous
 .DS_Store
 Thumbs.db
-\
 
 photo/
 

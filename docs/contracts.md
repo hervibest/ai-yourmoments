@@ -12,7 +12,7 @@ Use UTF-8 JSON. Subject names and field names are case-sensitive. The [worker](.
 | `AI.FACECAM.PROCESS` | `ai.single.facecam` | `facecam.user_id` |
 | `AI.BULK_PHOTO.PROCESS` | `ai.bulk.photo` | `bulk_photo.id` and each `photo_detail.photo_id` |
 
-The [publisher](../internal/publisher/jetstream.py) expects JetStream coverage for the three result subjects. Configure a separate stream for them. Adding them to `AI_STREAM` risks [stream deletion](issues.md#stream-deletion).
+The [publisher](../internal/publisher/jetstream.py) expects JetStream coverage for the three result subjects. Configure a separate stream for them. Adding them to `AI_STREAM` causes the worker to refuse startup.
 
 ### Single photo
 
@@ -107,7 +107,7 @@ An `ai.single.facecam` result uses the same match array. Here the reference was 
 }
 ```
 
-An `ai.bulk.photo` result wraps each photo result in `bulk_user_similar_photo`. Every element has the same two keys as a single photo result. Each match also includes `is_wishlist`, `is_resend`, `is_cart` and `is_favorite`, defaulting to false. The following empty example illustrates why the status alone cannot establish completeness.
+An `ai.bulk.photo` result wraps each photo result in `bulk_user_similar_photo`. Every element has the same two keys as a single photo result. Each match also includes `is_wishlist`, `is_resend`, `is_cart` and `is_favorite`, defaulting to false. The following example represents an empty submitted batch. A failed item prevents publication of a success result. Earlier items may already have been written to storage.
 
 ```json
 {
@@ -132,7 +132,7 @@ The published `similarity` is an integer level. Read the table as inclusive lowe
 
 ## gRPC surface
 
-The [AI proto](../internal/pb/ai.proto) declares service `ai.AiService`. All three responses contain `int64 status` and `string error`. The [handlers](../internal/delivery/grpc/ai_handler.py) intend to return 200 or 500 in the payload, but [processing currently fails](issues.md#grpc-processing).
+The [AI proto](../internal/pb/ai.proto) declares service `ai.AiService`. All three responses contain `int64 status` and `string error`. The [handlers](../internal/delivery/grpc/ai_handler.py) return payload status 200 after publication, 400 for rejected input or 500 for processing or publication failure.
 
 | Method | Request fields |
 | --- | --- |
